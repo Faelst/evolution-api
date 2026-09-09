@@ -41,9 +41,6 @@ services:
       evolution-net:
         aliases:
           - evolution-redis
-      dokploy-network:
-        aliases:
-          - evolution-redis
     expose:
       - "6379"
 

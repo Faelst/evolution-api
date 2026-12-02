@@ -6,7 +6,7 @@
   "type": "commonjs",
   "scripts": {
     "prebuild": "npm run db:generate",
-    "build": "tsc --noEmit && tsup",
+    "build": "NODE_OPTIONS=--max-old-space-size=2048 tsc --noEmit && NODE_OPTIONS=--max-old-space-size=2048 tsup",
     "start": "tsx ./src/main.ts",
     "start:prod": "node dist/main",
     "dev:server": "tsx watch ./src/main.ts",

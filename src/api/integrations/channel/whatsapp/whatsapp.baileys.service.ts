@@ -82,6 +82,11 @@ import { createId as cuid } from '@paralleldrive/cuid2';
 import { Instance, Message } from '@prisma/client';
 import { createJid } from '@utils/createJid';
 import { fetchLatestWaWebVersion } from '@utils/fetchLatestWaWebVersion';
+import {
+  decryptGroupHistoryBundle,
+  GROUP_HISTORY_DOWNLOAD_TIMEOUT_MS,
+  GROUP_HISTORY_MAX_DOWNLOAD_BYTES,
+} from '@utils/groupHistoryBundle';
 import { makeProxyAgent, makeProxyAgentUndici } from '@utils/makeProxyAgent';
 import { getOnWhatsappCache, saveOnWhatsappCache } from '@utils/onWhatsappCache';
 import { status } from '@utils/renderStatus';
@@ -89,7 +94,7 @@ import { sendTelemetry } from '@utils/sendTelemetry';
 import useMultiFileAuthStatePrisma from '@utils/use-multi-file-auth-state-prisma';
 import { AuthStateProvider } from '@utils/use-multi-file-auth-state-provider-files';
 import { useMultiFileAuthStateRedisDb } from '@utils/use-multi-file-auth-state-redis-db';
-import axios from 'axios';
+import axios, { AxiosRequestConfig } from 'axios';
 import makeWASocket, {
   AnyMessageContent,
   BufferedEventData,
@@ -109,6 +114,7 @@ import makeWASocket, {
   GetCatalogOptions,
   getContentType,
   getDevice,
+  getUrlFromDirectPath,
   GroupMetadata,
   isJidBroadcast,
   isJidGroup,
@@ -251,6 +257,7 @@ export class BaileysStartupService extends ChannelStartupService {
   private endSession = false;
   private logBaileys = this.configService.get<Log>('LOG').BAILEYS;
   private eventProcessingQueue: Promise<void> = Promise.resolve();
+  private historyQueue: Promise<void> = Promise.resolve();
 
   // Cache TTL constants (in seconds)
   private readonly MESSAGE_CACHE_TTL_SECONDS = 5 * 60; // 5 minutes - avoid duplicate message processing
@@ -923,6 +930,133 @@ export class BaileysStartupService extends ChannelStartupService {
     },
   };
 
+  private enqueueHistory(task: () => Promise<void>): Promise<void> {
+    const next = this.historyQueue.then(task).catch((error) => {
+      this.logger.error(`History queue task failed: ${(error as Error)?.message ?? error}`);
+    });
+    this.historyQueue = next;
+    return next;
+  }
+
+  /**
+   * Decrypt a WhatsApp group "share recent messages" bundle (messageHistoryBundle)
+   * and deliver the contained messages through the existing history-sync path, so
+   * they follow exactly the same persistence/dedupe rules as regular history sync.
+   * Backport of #2808 (live path only; adapted to 2.3.8's messaging-history.set).
+   */
+  private async processGroupHistoryBundle(received: WAMessage): Promise<void> {
+    return this.enqueueHistory(async () => {
+      const groupJid = received.key?.remoteJid;
+      const bundleId = received.key?.id ?? 'unknown';
+
+      try {
+        const bundle = received.message?.messageHistoryBundle;
+        if (!groupJid || !isJidGroup(groupJid)) {
+          return;
+        }
+
+        if (!bundle?.mediaKey || bundle.mediaKey.length !== 32) {
+          this.logger.warn(`GroupHistory bundle ${bundleId} for ${groupJid} missing valid 32-byte mediaKey`);
+          return;
+        }
+
+        if (
+          typeof bundle.directPath !== 'string' ||
+          !bundle.directPath.startsWith('/') ||
+          bundle.directPath.startsWith('//')
+        ) {
+          this.logger.warn(`GroupHistory bundle ${bundleId} for ${groupJid} has invalid directPath`);
+          return;
+        }
+
+        const url = getUrlFromDirectPath(bundle.directPath);
+        const config: AxiosRequestConfig = {
+          responseType: 'arraybuffer',
+          timeout: GROUP_HISTORY_DOWNLOAD_TIMEOUT_MS,
+          maxContentLength: GROUP_HISTORY_MAX_DOWNLOAD_BYTES,
+          maxBodyLength: GROUP_HISTORY_MAX_DOWNLOAD_BYTES,
+        };
+
+        if (this.localProxy?.enabled) {
+          config.httpsAgent = makeProxyAgent({
+            host: this.localProxy.host,
+            port: this.localProxy.port,
+            protocol: this.localProxy.protocol,
+            username: this.localProxy.username,
+            password: this.localProxy.password,
+          });
+        }
+
+        const response = await axios.get(url, config);
+        const file = Buffer.isBuffer(response.data) ? response.data : Buffer.from(response.data);
+
+        if (file.length > GROUP_HISTORY_MAX_DOWNLOAD_BYTES) {
+          throw new Error(`Downloaded bundle exceeds ${GROUP_HISTORY_MAX_DOWNLOAD_BYTES} bytes (${file.length})`);
+        }
+
+        const decoded = decryptGroupHistoryBundle(file, bundle.mediaKey, bundle.fileEncSha256);
+
+        if (this.endSession) {
+          this.logger.info(`Skipping GroupHistory bundle ${bundleId} for ${groupJid}: session ended`);
+          return;
+        }
+
+        const expectedCount = bundle.messageHistoryMetadata?.messageCount;
+        if (typeof expectedCount === 'number' && decoded.length !== expectedCount) {
+          this.logger.warn(
+            `GroupHistory bundle ${bundleId} for ${groupJid} decoded ${decoded.length} entries, expected ${expectedCount}`,
+          );
+        }
+
+        const messages: WAMessage[] = [];
+        for (const entry of decoded) {
+          if (!entry?.key?.id || !entry.message) {
+            continue;
+          }
+
+          if (entry.key.remoteJid && entry.key.remoteJid !== groupJid) {
+            this.logger.warn(
+              `GroupHistory bundle ${bundleId} skipped entry ${entry.key.id} with mismatched remoteJid for ${groupJid}`,
+            );
+            continue;
+          }
+
+          if (received.key?.fromMe !== true && entry.key.fromMe === true) {
+            this.logger.warn(
+              `GroupHistory bundle ${bundleId} skipped entry ${entry.key.id} with fromMe=true for ${groupJid}`,
+            );
+            continue;
+          }
+
+          const ts = Long.isLong(entry.messageTimestamp)
+            ? entry.messageTimestamp.toNumber()
+            : Number(entry.messageTimestamp);
+          if (!Number.isFinite(ts) || ts <= 0) {
+            continue;
+          }
+
+          entry.key.remoteJid = groupJid;
+          entry.messageTimestamp = ts;
+          messages.push(entry as WAMessage);
+        }
+
+        if (messages.length === 0) {
+          return;
+        }
+
+        await this.messageHandle['messaging-history.set']({
+          messages,
+          chats: [],
+          contacts: [],
+        });
+      } catch (error) {
+        this.logger.error(
+          `Failed to process GroupHistory bundle ${bundleId} for ${groupJid ?? 'unknown'}: ${(error as Error)?.message ?? error}`,
+        );
+      }
+    });
+  }
+
   private readonly messageHandle = {
     'messaging-history.set': async ({
       messages,
@@ -1175,8 +1309,34 @@ export class BaileysStartupService extends ChannelStartupService {
             continue;
           }
 
+          // Group "share recent messages" bundle: decrypt and replay its history
+          // in the background. The bundle message itself keeps its normal handling.
+          if (received.message?.messageHistoryBundle && isJidGroup(received.key?.remoteJid)) {
+            void this.processGroupHistoryBundle(received);
+          }
+
+          // Resolve @lid -> phone JID BEFORE the chat lookup, the DB row and the
+          // media path, so the stored message and contact are keyed by the phone
+          // number instead of the hidden lid. (Backport of #2663, live path only.)
+          const rawKey = received.key as ExtendedIMessageKey;
+          let resolvedRemoteJid = rawKey.remoteJid;
+          let resolvedRemoteJidAlt = rawKey.remoteJidAlt;
+          let resolvedParticipant = rawKey.participant;
+          let resolvedParticipantAlt = rawKey.participantAlt;
+          let resolvedAddressingMode = (rawKey as any).addressingMode;
+
+          if (resolvedRemoteJid?.endsWith('@lid') && resolvedRemoteJidAlt) {
+            resolvedRemoteJid = rawKey.remoteJidAlt;
+            resolvedRemoteJidAlt = rawKey.remoteJid;
+            resolvedAddressingMode = 'pn';
+          }
+          if (resolvedParticipant?.endsWith('@lid') && resolvedParticipantAlt) {
+            resolvedParticipant = rawKey.participantAlt;
+            resolvedParticipantAlt = rawKey.participant;
+          }
+
           const existingChat = await this.prismaRepository.chat.findFirst({
-            where: { instanceId: this.instanceId, remoteJid: received.key.remoteJid },
+            where: { instanceId: this.instanceId, remoteJid: resolvedRemoteJid },
             select: { id: true, name: true },
           });
 
@@ -1186,7 +1346,7 @@ export class BaileysStartupService extends ChannelStartupService {
             existingChat.name !== received.pushName &&
             received.pushName.trim().length > 0 &&
             !received.key.fromMe &&
-            !received.key.remoteJid.includes('@g.us')
+            !resolvedRemoteJid.includes('@g.us')
           ) {
             this.sendDataWebhook(Events.CHATS_UPSERT, [{ ...existingChat, name: received.pushName }]);
             if (this.configService.get<Database>('DATABASE').SAVE_DATA.CHATS) {
@@ -1196,12 +1356,27 @@ export class BaileysStartupService extends ChannelStartupService {
                   data: { name: received.pushName },
                 });
               } catch {
-                console.log(`Chat insert record ignored: ${received.key.remoteJid} - ${this.instanceId}`);
+                console.log(`Chat insert record ignored: ${resolvedRemoteJid} - ${this.instanceId}`);
               }
             }
           }
 
-          const messageRaw = this.prepareMessage(received);
+          const messageForPersist =
+            resolvedRemoteJid !== rawKey.remoteJid || resolvedParticipant !== rawKey.participant
+              ? {
+                  ...received,
+                  key: {
+                    ...received.key,
+                    remoteJid: resolvedRemoteJid,
+                    remoteJidAlt: resolvedRemoteJidAlt,
+                    participant: resolvedParticipant,
+                    participantAlt: resolvedParticipantAlt,
+                    addressingMode: resolvedAddressingMode,
+                  },
+                }
+              : received;
+
+          const messageRaw = this.prepareMessage(messageForPersist);
 
           if (messageRaw.messageType === 'pollUpdateMessage') {
             const pollCreationKey = messageRaw.message.pollUpdateMessage.pollCreationMessageKey;
@@ -1357,7 +1532,7 @@ export class BaileysStartupService extends ChannelStartupService {
             const { pollUpdates, ...messageData } = messageRaw;
             const msg = await this.prismaRepository.message.create({ data: messageData });
 
-            const { remoteJid } = received.key;
+            const remoteJid = resolvedRemoteJid;
             const timestamp = msg.messageTimestamp;
             const fromMe = received.key.fromMe.toString();
             const messageKey = `${remoteJid}_${timestamp}_${fromMe}`;
@@ -1412,7 +1587,7 @@ export class BaileysStartupService extends ChannelStartupService {
                     const mimetype = mimeTypes.lookup(fileName).toString();
                     const fullName = join(
                       `${this.instance.id}`,
-                      received.key.remoteJid,
+                      resolvedRemoteJid,
                       mediaType,
                       `${Date.now()}_${fileName}`,
                     );
@@ -1475,9 +1650,6 @@ export class BaileysStartupService extends ChannelStartupService {
           this.logger.verbose(messageRaw);
 
           sendTelemetry(`received.message.${messageRaw.messageType ?? 'unknown'}`);
-          if (messageRaw.key.remoteJid?.includes('@lid') && messageRaw.key.remoteJidAlt) {
-            messageRaw.key.remoteJid = messageRaw.key.remoteJidAlt;
-          }
           console.log(messageRaw);
 
           this.sendDataWebhook(Events.MESSAGES_UPSERT, messageRaw);
@@ -1490,7 +1662,7 @@ export class BaileysStartupService extends ChannelStartupService {
           });
 
           const contact = await this.prismaRepository.contact.findFirst({
-            where: { remoteJid: received.key.remoteJid, instanceId: this.instanceId },
+            where: { remoteJid: resolvedRemoteJid, instanceId: this.instanceId },
           });
 
           const contactRaw: {
@@ -1499,9 +1671,9 @@ export class BaileysStartupService extends ChannelStartupService {
             profilePicUrl?: string;
             instanceId: string;
           } = {
-            remoteJid: received.key.remoteJid,
+            remoteJid: resolvedRemoteJid,
             pushName: received.key.fromMe ? '' : received.key.fromMe == null ? '' : received.pushName,
-            profilePicUrl: (await this.profilePicture(received.key.remoteJid)).profilePictureUrl,
+            profilePicUrl: (await this.profilePicture(resolvedRemoteJid)).profilePictureUrl,
             instanceId: this.instanceId,
           };
 
@@ -3637,7 +3809,18 @@ export class BaileysStartupService extends ChannelStartupService {
           numberVerified = verify.find((v) => v.jid === user.jid);
         }
 
-        const numberJid = numberVerified?.jid || user.jid;
+        let numberJid = numberVerified?.jid || user.jid;
+        if (
+          user.number.startsWith('55') &&
+          user.number.length === 13 &&
+          user.number[4] === '9' &&
+          numberJid.includes('@s.whatsapp.net')
+        ) {
+          const jidNum = numberJid.split('@')[0];
+          if (jidNum.length === 12) {
+            numberJid = `${user.number}@s.whatsapp.net`;
+          }
+        }
 
         return new OnWhatsAppDto(
           numberJid,
@@ -4678,6 +4861,21 @@ export class BaileysStartupService extends ChannelStartupService {
     if (messageRaw.message.extendedTextMessage) {
       messageRaw.messageType = 'conversation';
       messageRaw.message.conversation = messageRaw.message.extendedTextMessage.text;
+
+      /**
+       * Keep the reply metadata before dropping the wrapper.
+       *
+       * `stanzaId`, `participant` and `quotedMessage` live inside the
+       * extendedTextMessage's own contextInfo. Deleting the wrapper dropped
+       * them, so every text reply reached webhooks and the database unquoted,
+       * while media replies (never flattened) kept theirs.
+       */
+      const quotedContext = messageRaw.message.extendedTextMessage.contextInfo;
+
+      if (quotedContext) {
+        messageRaw.contextInfo = { ...(messageRaw.contextInfo ?? {}), ...quotedContext };
+      }
+
       delete messageRaw.message.extendedTextMessage;
     }
 
@@ -5097,12 +5295,22 @@ export class BaileysStartupService extends ChannelStartupService {
       if (!message.pushName) {
         if (messageKey.fromMe) {
           message.pushName = 'Você';
+        } else if (messageKey.participant) {
+          /**
+           * The sender comes from the message key.
+           *
+           * `contextInfo.participant` is the author of the QUOTED message, not
+           * of this one, so it may only stand in when the key carries nothing.
+           * It used to be checked first, which was harmless while contextInfo
+           * never carried a participant — and would mislabel the sender of a
+           * text reply now that the quote is preserved.
+           */
+          message.pushName = messageKey.participant.split('@')[0];
         } else if (message.contextInfo) {
           const contextInfo = message.contextInfo as { participant?: string };
+
           if (contextInfo.participant) {
             message.pushName = contextInfo.participant.split('@')[0];
-          } else if (messageKey.participant) {
-            message.pushName = messageKey.participant.split('@')[0];
           }
         }
       }

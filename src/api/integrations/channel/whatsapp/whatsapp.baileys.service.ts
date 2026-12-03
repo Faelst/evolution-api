@@ -539,6 +539,17 @@ export class BaileysStartupService extends ChannelStartupService {
       if (full) {
         return webMessageInfo[0];
       }
+
+      // Row not found: return undefined, never a truthy empty envelope. Baileys'
+      // getMessage treats ANY truthy return as "message found" and relays it to
+      // satisfy a retry request — an empty { conversation: '' } burns one of the
+      // retry attempts and leaves the recipient stuck on "Waiting for this
+      // message" forever (issue #2705). undefined lets Baileys fall through to
+      // its placeholder/resend path instead.
+      if (!webMessageInfo[0]) {
+        return undefined;
+      }
+
       if (webMessageInfo[0].message?.pollCreationMessage) {
         const messageSecretBase64 = webMessageInfo[0].message?.messageContextInfo?.messageSecret;
 
@@ -556,7 +567,8 @@ export class BaileysStartupService extends ChannelStartupService {
 
       return webMessageInfo[0].message;
     } catch {
-      return { conversation: '' };
+      // See above: undefined (not an empty envelope) on any lookup failure.
+      return undefined;
     }
   }
 
@@ -1299,6 +1311,27 @@ export class BaileysStartupService extends ChannelStartupService {
 
           if ((type !== 'notify' && type !== 'append') || editedMessage || !received?.message) {
             continue;
+          }
+
+          // Unwrap disappearing-message / view-once envelopes BEFORE any content
+          // handling (issue #2773). Baileys delivers these messages with the real
+          // content nested under `ephemeralMessage.message` / `viewOnceMessage.message`;
+          // it only unwraps on demand via normalizeMessageContent, which Evolution
+          // never calls on the live path. Left wrapped, getContentType() reports
+          // `ephemeralMessage`, the extendedTextMessage->conversation flattening and
+          // the isMedia checks below never fire, and the message reaches webhooks and
+          // the database with its text/media buried — so every offer sent in a chat
+          // with disappearing messages on is effectively invisible to consumers.
+          // Note: `editedMessage` is handled above and already skipped by the guard,
+          // so it is intentionally NOT unwrapped here.
+          for (let i = 0; i < 5 && received.message; i++) {
+            const inner =
+              received.message.ephemeralMessage ||
+              received.message.viewOnceMessage ||
+              received.message.viewOnceMessageV2 ||
+              received.message.viewOnceMessageV2Extension;
+            if (!inner?.message) break;
+            received.message = inner.message;
           }
 
           if (Long.isLong(received.messageTimestamp)) {

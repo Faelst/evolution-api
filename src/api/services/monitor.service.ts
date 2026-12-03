@@ -3,7 +3,7 @@ import { ProviderFiles } from '@api/provider/sessions';
 import { PrismaRepository } from '@api/repository/repository.service';
 import { channelController } from '@api/server.module';
 import { Events, Integration } from '@api/types/wa.types';
-import { CacheConf, Chatwoot, ConfigService, Database, DelInstance, ProviderSession } from '@config/env.config';
+import { Auth, CacheConf, Chatwoot, ConfigService, Database, DelInstance, ProviderSession } from '@config/env.config';
 import { Logger } from '@config/logger.config';
 import { INSTANCE_DIR, STORE_DIR } from '@config/path.config';
 import { NotFoundException } from '@exceptions';
@@ -125,6 +125,16 @@ export class WAMonitoringService {
         },
       },
     });
+
+    // The `token` column holds the instance's auth hash (its apikey). With
+    // AUTHENTICATION_EXPOSE_IN_FETCH_INSTANCES=false it must not leak through
+    // fetchInstances (issue #2677): the flag was only ever applied to the webhook
+    // `apiKey` field, never to this HTTP response, so the full token was returned
+    // unconditionally — a real exposure on a server that hosts several instances.
+    const expose = this.configService.get<Auth>('AUTHENTICATION').EXPOSE_IN_FETCH_INSTANCES;
+    if (!expose) {
+      return instances.map((instance) => ({ ...instance, token: null }));
+    }
 
     return instances;
   }
